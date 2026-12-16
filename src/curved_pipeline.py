@@ -12,7 +12,7 @@ import numpy as np
 from src.color_filter import isolate_lane_colors
 from src.edges import detect_edges
 from src.roi import apply_roi_mask
-from src.bev_curve import warp_to_bev, fit_polynomial_lanes
+from src.bev_curve import warp_to_bev, fit_polynomial_from_prior
 
 YM_PER_PIX = 30.0 / 720.0
 XM_PER_PIX = 3.7 / 700.0
@@ -45,6 +45,31 @@ class PolySmoother:
         self.left, self.left_missed = self._step(left_fit, self.left, self.left_missed)
         self.right, self.right_missed = self._step(right_fit, self.right, self.right_missed)
         return self.left, self.right
+
+
+def is_valid_lane_pair(
+    left_fit: Optional[np.ndarray],
+    right_fit: Optional[np.ndarray],
+    h: int,
+) -> bool:
+    """Reject impossible lane fits (crossing lanes, bad width, or <25m curvature spike)."""
+    if left_fit is None or right_fit is None:
+        return False
+    y = h - 1
+    lx = left_fit[0] * y**2 + left_fit[1] * y + left_fit[2]
+    rx = right_fit[0] * y**2 + right_fit[1] * y + right_fit[2]
+    width_m = (rx - lx) * XM_PER_PIX
+    if not (2.2 <= width_m <= 5.2):
+        return False
+
+    a_m = left_fit[0] * XM_PER_PIX / (YM_PER_PIX**2)
+    b_m = left_fit[1] * XM_PER_PIX / YM_PER_PIX
+    denom = abs(2.0 * a_m)
+    if denom > 1e-6:
+        rad = ((1.0 + (2.0 * a_m * y * YM_PER_PIX + b_m) ** 2) ** 1.5) / denom
+        if rad < 25.0:
+            return False
+    return True
 
 
 def draw_curved_overlay(
@@ -106,7 +131,9 @@ def process_video(input_path: str, output_path: str) -> None:
         roi_edges = apply_roi_mask(edges)
         t3 = time.perf_counter()
         bev_edges, m_inv = warp_to_bev(roi_edges)
-        left_fit, right_fit = fit_polynomial_lanes(bev_edges)
+        left_fit, right_fit = fit_polynomial_from_prior(bev_edges, smoother.left, smoother.right)
+        if not is_valid_lane_pair(left_fit, right_fit, h):
+            left_fit, right_fit = None, None
         t4 = time.perf_counter()
         left_s, right_s = smoother.update(left_fit, right_fit)
         annotated = draw_curved_overlay(frame, m_inv, left_s, right_s)
